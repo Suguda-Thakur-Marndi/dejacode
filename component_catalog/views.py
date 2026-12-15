@@ -1861,7 +1861,8 @@ def send_scan_notification(request, key):
     # Triggers the Package data automatic update from Scan results, if enabled.
     run = json_data.get("run")
     scan_status = run.get("status")
-    if scan_status.lower() == "success":
+    updated_fields = []
+    if scan_status and scan_status.lower() == "success":
         updated_fields = package.update_from_scan(user, update_products=True)
 
     if updated_fields:

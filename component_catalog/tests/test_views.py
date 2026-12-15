@@ -48,6 +48,7 @@ from component_catalog.views import ComponentListView
 from component_catalog.views import PackageListView
 from component_catalog.views import PackageTabScanView
 from component_catalog.views import get_packages_for_package_url
+from dejacode_toolkit.scancodeio import ScanStatus
 from dejacode_toolkit.scancodeio import get_webhook_url
 from dejacode_toolkit.vulnerablecode import VulnerableCode
 from dejacode_toolkit.vulnerablecode import get_plain_purls
@@ -3495,6 +3496,145 @@ class PackageUserViewsTestCase(MaxQueryMixin, TestCase):
         notif = Notification.objects.latest("timestamp")
         expected = "Automatically updated license_expression, homepage_url from scan results"
         self.assertIn(expected, notif.description)
+
+    def get_scan_notification_data(self, status="success"):
+        return {
+            "project": {
+                "uuid": "5f2cdda6-fe86-4587-81f1-4d407d4d2c02",
+                "name": "project_name",
+                "input_sources": [
+                    {
+                        "uuid": "8e454229-70f4-476f-a56f-2967eb2e8f4c",
+                        "filename": self.package1.filename,
+                        "download_url": self.package1.download_url,
+                        "is_uploaded": False,
+                        "tag": "",
+                        "size": 8731,
+                        "is_file": True,
+                        "exists": True,
+                    }
+                ],
+            },
+            "run": {
+                "uuid": "b45149cf-9e4c-41e5-8824-6abe7207551a",
+                "pipeline_name": "scan_single_package",
+                "status": status,
+            },
+        }
+
+    @mock.patch("component_catalog.models.Package.update_from_scan")
+    @mock.patch("dejacode_toolkit.scancodeio.ScanCodeIO.is_configured")
+    def test_send_scan_notification_failed_scan(self, mock_is_configured, mock_update_from_scan):
+        mock_is_configured.return_value = True
+        self.dataspace.enable_package_scanning = True
+        self.dataspace.update_packages_from_scan = True
+        self.dataspace.save()
+
+        webhook_url = get_webhook_url("notifications:send_scan_notification", self.super_user.uuid)
+        data = self.get_scan_notification_data(status=ScanStatus.FAILURE)
+
+        response = self.client.post(webhook_url, data=data, content_type="application/json")
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(b'{"message": "Notification created"}', response.content)
+        mock_update_from_scan.assert_not_called()
+
+        notif = Notification.objects.get()
+        self.assertTrue(notif.unread)
+        self.assertEqual(self.super_user, notif.actor)
+        self.assertEqual("Scan failure", notif.verb)
+        self.assertEqual(self.package1, notif.action_object)
+        self.assertEqual(self.super_user, notif.recipient)
+        self.assertEqual(self.package1.download_url, notif.description)
+
+    @mock.patch("component_catalog.models.Package.update_from_scan")
+    @mock.patch("dejacode_toolkit.scancodeio.ScanCodeIO.is_configured")
+    def test_send_scan_notification_other_unsuccessful_statuses(
+        self, mock_is_configured, mock_update_from_scan
+    ):
+        mock_is_configured.return_value = True
+        self.dataspace.enable_package_scanning = True
+        self.dataspace.update_packages_from_scan = True
+        self.dataspace.save()
+
+        webhook_url = get_webhook_url("notifications:send_scan_notification", self.super_user.uuid)
+        unsuccessful_statuses = [
+            ScanStatus.STOPPED,
+            ScanStatus.STALE,
+            ScanStatus.NOT_STARTED,
+            ScanStatus.QUEUED,
+            ScanStatus.RUNNING,
+            "FAILURE",
+            "",
+        ]
+
+        for status in unsuccessful_statuses:
+            with self.subTest(status=status):
+                Notification.objects.all().delete()
+                mock_update_from_scan.reset_mock()
+                data = self.get_scan_notification_data(status=status)
+
+                response = self.client.post(webhook_url, data=data, content_type="application/json")
+                self.assertEqual(200, response.status_code)
+                self.assertEqual(b'{"message": "Notification created"}', response.content)
+                mock_update_from_scan.assert_not_called()
+
+                notif = Notification.objects.get()
+                self.assertTrue(notif.unread)
+                self.assertEqual(self.super_user, notif.actor)
+                self.assertEqual(f"Scan {status}", notif.verb)
+                self.assertEqual(self.package1, notif.action_object)
+                self.assertEqual(self.super_user, notif.recipient)
+                self.assertEqual(self.package1.download_url, notif.description)
+
+    @mock.patch("dejacode_toolkit.scancodeio.ScanCodeIO.update_from_scan")
+    @mock.patch("dejacode_toolkit.scancodeio.ScanCodeIO.is_configured")
+    def test_send_scan_notification_successful_scan_regression(
+        self, mock_is_configured, mock_update_from_scan
+    ):
+        mock_is_configured.return_value = True
+        self.dataspace.enable_package_scanning = True
+        self.dataspace.update_packages_from_scan = True
+        self.dataspace.save()
+
+        webhook_url = get_webhook_url("notifications:send_scan_notification", self.super_user.uuid)
+
+        mock_update_from_scan.return_value = ["license_expression", "homepage_url"]
+        response = self.client.post(
+            webhook_url,
+            data=self.get_scan_notification_data(status=ScanStatus.SUCCESS),
+            content_type="application/json",
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(b'{"message": "Notification created"}', response.content)
+        mock_update_from_scan.assert_called_once_with(package=self.package1, user=self.super_user)
+
+        notif = Notification.objects.get()
+        self.assertTrue(notif.unread)
+        self.assertEqual(self.super_user, notif.actor)
+        self.assertEqual("Scan success", notif.verb)
+        self.assertEqual(self.package1, notif.action_object)
+        self.assertEqual(self.super_user, notif.recipient)
+        expected_description = (
+            "Automatically updated license_expression, homepage_url from scan results\n"
+            f"{self.package1.download_url}"
+        )
+        self.assertEqual(expected_description, notif.description)
+
+        Notification.objects.all().delete()
+        mock_update_from_scan.reset_mock()
+        mock_update_from_scan.return_value = []
+        response = self.client.post(
+            webhook_url,
+            data=self.get_scan_notification_data(status="SUCCESS"),
+            content_type="application/json",
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(b'{"message": "Notification created"}', response.content)
+        mock_update_from_scan.assert_called_once_with(package=self.package1, user=self.super_user)
+
+        notif = Notification.objects.get()
+        self.assertEqual("Scan SUCCESS", notif.verb)
+        self.assertEqual(self.package1.download_url, notif.description)
 
     def test_package_details_mark_notifications_as_read(self):
         package_url = self.package1.get_absolute_url()
